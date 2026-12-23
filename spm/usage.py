@@ -1,10 +1,17 @@
 """Count how often each skill was used in past agent sessions. Read-only.
 
   Claude Code  ~/.claude/projects/**/*.jsonl   Skill tool calls and /slash commands
-  OpenCode     ~/.local/share/opencode/opencode.db   parts with tool "skill"
+  OpenCode     ~/.local/share/opencode/opencode.db   tool calls named "skill". OpenCode
+               moved them twice (table part, then session_message, then
+               session_part) and copied old calls over, so all three are read
+               and a call found twice counts once
   Codex        ~/.codex/sessions/**/*.jsonl    reads of .../skills/<name>/SKILL.md
   Gemini CLI   ~/.gemini/tmp/<project>/chats/*.json[l]   activate_skill tool calls
                (~/.gemini/projects.json maps project folders to <project>)
+
+When OpenCode runs a session through Claude Code, both write the call down, with
+the same call id. It counts once, as OpenCode; the Claude Code log is used only
+for calls the OpenCode database does not have.
 
 Skills behind a pack router are not called by name: the agent reads
 using-<pack>/references/<name>/<name>.md. Those reads count too, with
@@ -29,6 +36,7 @@ ROUTER_READ = re.compile(r"using-[a-z0-9-]+[\\/]+references[\\/]+([A-Za-z0-9_.-]
 CWD = re.compile(r'"cwd":"([^"]+)"')
 GEMINI_CALL = re.compile(r'"name"\s*:\s*"activate_skill"[^{}]*?"args"\s*:\s*\{[^{}]*?"name"\s*:\s*"([^"]+)"')
 TIMESTAMP = re.compile(r'"(?:timestamp|startTime)"\s*:\s*"(\d{4}-\d{2}-\d{2})')
+BRIDGE = "mcp__opencode__"  # OpenCode's tools as a Claude Code session names them
 AGENTS = ("claude", "opencode", "codex", "gemini")
 
 
@@ -62,6 +70,9 @@ def events(names: set[str], home: Path | None = None,
         except (ValueError, OSError):
             pass
 
+    # first, so calls that the Claude Code logs repeat can be recognized
+    opencode_calls = _opencode(home / ".local" / "share" / "opencode" / "opencode.db", add, first)
+
     claude = list((home / ".claude" / "projects").rglob("*.jsonl"))
     oldest(claude)
     for f in claude:
@@ -70,6 +81,9 @@ def events(names: set[str], home: Path | None = None,
             with f.open(encoding="utf8", errors="ignore") as fh:
                 for line in fh:
                     cwd = _first_cwd(line, cwd)
+                    if f'"name":"{BRIDGE}' in line:
+                        _bridged(line, cwd, opencode_calls, add)
+                        continue
                     skill, read = '"name":"Skill"' in line or "<command-name>/" in line, "references" in line
                     if not (skill or read):
                         continue
@@ -82,36 +96,6 @@ def events(names: set[str], home: Path | None = None,
                         for s in set(ROUTER_READ.findall(line)):
                             add(s, day, cwd, "claude", "router")
         except OSError:
-            pass
-
-    oc = home / ".local" / "share" / "opencode" / "opencode.db"
-    if oc.exists():
-        try:
-            con = sqlite3.connect(f"file:{oc}?mode=ro", uri=True)
-            try:
-                q = ("select p.time_created, p.data, s.directory from part p left join session s "
-                     "on s.id = p.session_id where p.data like '%\"tool\":\"skill\"%' "
-                     "or (p.data like '%\"tool\":\"read\"%' and p.data like '%references%')")
-                for t, data, d in con.execute(q):
-                    try:
-                        j = json.loads(data)
-                        inp = j["state"]["input"]
-                    except (KeyError, ValueError, TypeError):
-                        continue
-                    day = _day(t / 1000)
-                    if j.get("tool") == "skill":
-                        nm = inp.get("name") or inp.get("id")  # V2 calls it id
-                        if isinstance(nm, str):
-                            add(nm, day, d, "opencode")
-                    else:
-                        for s in set(ROUTER_READ.findall(json.dumps(inp))):
-                            add(s, day, d, "opencode", "router")
-                row = con.execute("select min(time_created) from session").fetchone()
-                if row and row[0]:
-                    first.append(_day(row[0] / 1000))
-            finally:
-                con.close()
-        except sqlite3.Error:
             pass
 
     codex = list((home / ".codex" / "sessions").rglob("*.jsonl"))
@@ -138,6 +122,100 @@ def events(names: set[str], home: Path | None = None,
 
     first += [r[1] for r in out if r[1] != "?"]
     return out, (min(first) if first else None)
+
+
+def _record(tool: str, inp, day: str, cwd, agent: str, add) -> None:
+    """Count one OpenCode tool call: the skill tool, or a read behind a router."""
+    if not isinstance(inp, dict):
+        return
+    if tool == "skill":
+        name = inp.get("id") or inp.get("name")  # OpenCode 2 calls it id
+        if isinstance(name, str):
+            add(name, day, cwd, agent)
+    elif tool == "read":
+        for s in set(ROUTER_READ.findall(json.dumps(inp))):
+            add(s, day, cwd, agent, "router")
+
+
+def _bridged(line: str, cwd, counted: set[str], add) -> None:
+    """OpenCode tool calls in a Claude Code log line, unless already counted."""
+    try:
+        blocks = json.loads(line)["message"]["content"]
+    except (ValueError, KeyError, TypeError):
+        return
+    m = re.search(r'"timestamp":"([^"]{10})', line)
+    for b in blocks if isinstance(blocks, list) else []:
+        if not isinstance(b, dict) or b.get("type") != "tool_use" or b.get("id") in counted:
+            continue
+        tool = str(b.get("name") or "")
+        if tool.startswith(BRIDGE):
+            _record(tool.removeprefix(BRIDGE), b.get("input"), m.group(1) if m else "?", cwd, "opencode", add)
+
+
+def _opencode(db: Path, add, first: list[str]) -> set[str]:
+    """Count skill calls in OpenCode's database. Returns the ids of the calls seen."""
+    calls: set[str] = set()
+    if not db.exists():
+        return calls
+    try:
+        con = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
+    except sqlite3.Error:
+        return calls
+    seen: set[tuple] = set()  # (session, call id): ids are unique only within a session
+    dirs: dict[str, str] = {}
+
+    def call(session, cid, tool, inp, ms):
+        if tool not in ("skill", "read"):
+            return
+        if cid:
+            if (session, cid) in seen:
+                return
+            seen.add((session, cid))
+            calls.add(cid)
+        _record(tool, inp, _day(ms / 1000), dirs.get(session), "opencode", add)
+
+    def query(sql: str):
+        """Rows, or nothing when this OpenCode version lacks the table."""
+        try:
+            yield from con.execute(sql)
+        except sqlite3.Error:
+            return
+
+    def parsed(data) -> dict:
+        try:
+            j = json.loads(data)
+        except (ValueError, TypeError):
+            return {}
+        return j if isinstance(j, dict) else {}
+
+    def state_input(j: dict):
+        st = j.get("state")
+        return st.get("input") if isinstance(st, dict) else None
+
+    try:
+        for table in ("session", "session_v2"):
+            for sid, d, ms in query(f"select id, directory, time_created from {table}"):
+                dirs[sid] = d
+                if ms:
+                    first.append(_day(ms / 1000))
+        for sid, ms, data in query("select session_id, time_created, data from session_part where type = 'tool' "
+                                   "and (data like '%\"skill\"%' or data like '%references%')"):
+            j = parsed(data)
+            call(sid, j.get("id"), j.get("name"), state_input(j), ms)
+        for sid, ms, data in query("select session_id, time_created, data from session_message where type = 'assistant' "
+                                   "and (data like '%\"skill\"%' or data like '%references%')"):
+            content = parsed(data).get("content")
+            for b in content if isinstance(content, list) else []:
+                if isinstance(b, dict) and b.get("type") == "tool":
+                    call(sid, b.get("id"), b.get("name"), state_input(b), ms)
+        for sid, ms, data in query("select session_id, time_created, data from part where "
+                                   "data like '%\"tool\":\"skill\"%' "
+                                   "or (data like '%\"tool\":\"read\"%' and data like '%references%')"):
+            j = parsed(data)
+            call(sid, j.get("callID"), j.get("tool"), state_input(j), ms)
+    finally:
+        con.close()
+    return calls
 
 
 def _gemini(gh: Path, add, oldest) -> None:
