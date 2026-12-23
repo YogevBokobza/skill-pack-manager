@@ -252,7 +252,7 @@ def manifest_summary(data: dict, folder) -> dict | None:
         return None
     if "error" in m:
         return {"error": m["error"]}
-    attached = set(packset.direct(data, folder))
+    attached = set(packset.direct(data, folder) + packset.inherited(data, folder))
     pending = [a for a in m["attach"] if a not in attached]
     undefined = [n for n in m["packs"] if n not in data["packs"]]
     return {"attach": m["attach"], "packs": sorted(m["packs"]), "pending": pending, "undefined": undefined,

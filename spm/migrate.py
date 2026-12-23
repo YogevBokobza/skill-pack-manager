@@ -25,10 +25,10 @@ import sqlite3
 import time
 from pathlib import Path
 
-from . import repo
-from .core import SKILL_DIRS, all_folders, classify, is_link, make_junction, norm, safe_unlink
+from . import repo, worktree
+from .core import SKILL_DIRS, all_folders, classify, is_link, norm, safe_unlink
 from .mcp import CLIENTS
-from .osinfo import process_running
+from .osinfo import make_junction, make_worktree_link, process_running
 from .sources import CcSwitchSource, LocalSource, SourceError, ccswitch_source
 
 CCSWITCH_PROCESSES = ("cc-switch", "cc-switch.exe", "CC Switch")
@@ -85,7 +85,10 @@ def plan(cc: CcSwitchSource, local: LocalSource, packs_data: dict, replace: bool
 
     # skipped names keep pointing at cc-switch: their store copy is a different skill
     will_have = set(p["skills_copy"]) | set(p["skills_replace"]) | set(p["skills_done"])
-    for folder in all_folders(packs_data):
+    folders = all_folders(packs_data)
+    known = {norm(x) for x in folders}
+    folders += [str(wt) for x in folders for wt in worktree.linked(x) if norm(wt) not in known]
+    for folder in folders:
         f = Path(folder)
         for rel in SKILL_DIRS:
             sd = f / rel
@@ -150,7 +153,7 @@ def apply(p: dict, cc: CcSwitchSource, local: LocalSource, data_dir: Path,
             try:
                 if is_link(e) and classify(e, cc.store) == "managed" and (local.store / name / "SKILL.md").is_file():
                     safe_unlink(e, cc.store)
-                    make_junction(local.store / name, e)
+                    (make_worktree_link if worktree.main_of(folder) else make_junction)(local.store / name, e)
                     log.append(f"relinked {folder} {rel}/{name}")
             except OSError as ex:
                 errors.append(f"relink {e}: {ex}")

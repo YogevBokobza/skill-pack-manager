@@ -27,6 +27,8 @@ import sys
 import tomllib
 from pathlib import Path
 
+from . import worktree
+
 CLIENTS = ("claude", "opencode", "codex", "gemini")  # gemini only when enabled
 NAME = re.compile(r"^[A-Za-z0-9_.-]{1,64}$")
 NO_WINDOW = 0x08000000 if os.name == "nt" else 0
@@ -143,9 +145,15 @@ class ClaudeLocal:
         return self._json().get("projects") or {}
 
     def read(self, folder: Path) -> dict:
-        nf = norm(folder)
+        # Claude Code keeps local-scope servers under the main checkout, also
+        # when it runs in a worktree: all checkouts share one list
+        main = worktree.main_of(folder)
+        nf = norm(main or folder)
         for key, v in self._projects().items():
             if norm(key) == nf:
+                return dict(v.get("mcpServers") or {})
+        for key, v in self._projects().items() if main else ():  # git's path and Claude's can be spelled differently
+            if Path(key).name.lower() == main.name.lower() and norm(os.path.realpath(key)) == norm(os.path.realpath(main)):
                 return dict(v.get("mcpServers") or {})
         return {}
 
@@ -489,15 +497,16 @@ def global_adapters(claude_json: Path, claude_cli: Path, codex_global: Path, ope
 # -------------------------------------------------------------- desired/plan
 
 def desired(data: dict, folder) -> dict[str, list[str]]:
-    from .packset import active
-    nf, out = norm(folder), {}
+    from .packset import active, owners
+    nf, out = {norm(o) for o in owners(data, folder)}, {}
     for pname in active(data, folder):
         for m in data["packs"][pname].get("mcp", []):
             out.setdefault(m, []).append(pname)
     for path, v in data.get("folders", {}).items():
-        if norm(path) == nf:
+        if norm(path) in nf:
             for m in v.get("mcp", []):
-                out.setdefault(m, []).append("+extra")
+                if "+extra" not in out.setdefault(m, []):
+                    out[m].append("+extra")
     return out
 
 
@@ -542,6 +551,14 @@ def plan(data: dict, folder, catalog: Catalog, adapters: dict, off: dict | None 
         return res
     tracked = tracked or Tracked(folder, adapters)
     want, have = desired(data, folder), actual(folder, catalog, adapters, tracked)
+    # Claude's list is shared by all checkouts of a repository. The main one
+    # adds what it wants and removes what no checkout wants; a worktree only
+    # adds what is wanted there alone.
+    from .packset import owners, worktrees
+    main = next(iter(owners(data, folder)[1:]), None)
+    from_main = set(desired(data, main)) if main else set()
+    unwanted = any("claude" in places for name, places in have.items() if name not in want)
+    elsewhere = {m for wt in worktrees(data, folder) for m in desired(data, wt)} if unwanted else set()
     for name in sorted(want):
         if name not in catalog:
             res["mcp_missing"].append(name)
@@ -550,7 +567,7 @@ def plan(data: dict, folder, catalog: Catalog, adapters: dict, off: dict | None 
         for c, a in adapters.items():
             kind = have.get(name, {}).get(c)
             why = a.supports(cfg)
-            if kind == "managed":
+            if kind == "managed" or (c == "claude" and name in from_main):
                 continue
             if kind in ("own", "locked"):
                 res["mcp_conflicts"].append([c, name, kind])
@@ -567,12 +584,12 @@ def plan(data: dict, folder, catalog: Catalog, adapters: dict, off: dict | None 
         if name in want:
             continue
         for c, kind in places.items():
-            if kind == "managed":
+            if kind == "managed" and not (c == "claude" and (main or name in elsewhere)):
                 res["mcp_remove"].append([c, name])
     if off:
         for name, places in sorted(actual(folder, catalog, off).items()):
             for c, kind in places.items():
-                if kind == "managed":
+                if kind == "managed" and not (c == "claude" and main):
                     res["mcp_remove"].append([c, name])
     return res
 

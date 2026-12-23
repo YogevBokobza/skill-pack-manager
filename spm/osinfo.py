@@ -92,6 +92,20 @@ def make_junction(src: Path, dst: Path) -> None:
         os.symlink(src, dst, target_is_directory=True)
 
 
+def make_worktree_link(src: Path, dst: Path) -> None:
+    """A link inside a git worktree. On Windows `git worktree remove` deletes
+    symlinks but leaves junctions behind, with the folders above them, so a
+    symlink comes first; without Developer Mode or admin rights Windows refuses
+    it and a junction does the job."""
+    if WINDOWS:
+        try:
+            os.symlink(src, dst, target_is_directory=True)
+            return
+        except OSError:
+            pass
+    make_junction(src, dst)
+
+
 def unlink_link(p) -> None:
     """Remove a link itself, never its target."""
     if os.path.isjunction(p):

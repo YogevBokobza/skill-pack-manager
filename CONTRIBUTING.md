@@ -46,6 +46,7 @@ for the `claude` CLI so nothing is written to your real `~/.claude.json`.
 | `spm/scan.py` | pattern checks of a skill's files before install and update (read as text, never run) |
 | `spm/router.py` | pack routers: template, AI writers (Claude/Codex CLI, Anthropic/OpenAI API), rendering, storage |
 | `spm/packset.py` | packs that include packs: expansion, cycle checks, which folders a pack change touches |
+| `spm/worktree.py` | git worktrees: finds a worktree's main checkout and a checkout's worktrees, from git's files |
 | `spm/share.py` | pack files and `.skillpacks.json`: export without secrets, strict parsing, import preview |
 | `spm/evaluate.py` | router tests: test requests, the judge prompt, scoring, saved results |
 | `spm/migrate.py` | migration from cc-switch: skills, MCP servers, project links, global skills |

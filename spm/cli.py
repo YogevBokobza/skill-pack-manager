@@ -244,6 +244,9 @@ class Cli:
             def text():
                 self.p(f)
                 self.p(f"  packs: {', '.join(v['packs']) or 'none'}   extras: {', '.join(v['extras']) or 'none'}")
+                if v["worktree_of"]:
+                    got = v["inherited"] + v["inherited_extras"] + v["inherited_mcp"]
+                    self.p(f"  worktree of {v['worktree_of']}, from there: {', '.join(got) or 'nothing'}")
                 self.p(f"  {'in sync' if v['in_sync'] else 'out of sync: run spm sync'}")
                 for s in v["skills"]:
                     self.p(f"  {STATUS.get(s['status'], s['status']):<26} {s['skill']}"
@@ -262,6 +265,11 @@ class Cli:
                 via = [f"{p} via {', '.join(r['via_from'].get(p, []))}" for p in r.get("via") or []]
                 self.p(f"{state:<12} {r['folder']}  [{', '.join(r['packs'] + via) or 'no pack'}]"
                        + (f" +{len(r['extras'])} extra" if r["extras"] else ""))
+                wts = r["worktrees"]
+                if wts:
+                    late = sum(not w["in_sync"] for w in wts)
+                    self.p(f"{'':<12} {len(wts)} worktree{'s' if len(wts) != 1 else ''}, "
+                           + (f"{late} out of sync" if late else "in sync"))
         return self.emit(rows, text)
 
     def c_packs(self):
