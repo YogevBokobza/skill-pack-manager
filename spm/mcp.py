@@ -51,13 +51,16 @@ def toml_inline(d: dict) -> str:
     return "{ " + ", ".join(f"{toml_str(k)} = {toml_str(str(v))}" for k, v in d.items()) + " }"
 
 
-def git_tracked(folder: Path, rel: str) -> bool:
+def git_tracked(folder: Path, rels: list[str]) -> set[str]:
+    """The paths in rels (relative to folder) that git tracks, from one git call."""
+    if not rels:
+        return set()
     try:
-        r = subprocess.run(["git", "ls-files", "--error-unmatch", rel], cwd=folder, capture_output=True,
+        r = subprocess.run(["git", "ls-files", "-z", "--", *rels], cwd=folder, capture_output=True,
                            creationflags=NO_WINDOW, timeout=15)
     except (OSError, subprocess.TimeoutExpired):
-        return False
-    return r.returncode == 0
+        return set()
+    return set(r.stdout.decode("utf8", "replace").split("\0")) & set(rels) if r.returncode == 0 else set()
 
 
 class McpError(Exception):
@@ -146,9 +149,6 @@ class ClaudeLocal:
                 return dict(v.get("mcpServers") or {})
         return {}
 
-    def tracked(self, folder: Path) -> bool:
-        return False
-
     @staticmethod
     def spec(cfg: dict) -> dict:
         if cfg.get("url"):
@@ -202,9 +202,6 @@ class OpenCodeFile:
         except McpError:
             return {}
         return dict((j or {}).get("mcp") or {})
-
-    def tracked(self, folder: Path) -> bool:
-        return git_tracked(folder, self.rel)
 
     @staticmethod
     def spec(cfg: dict) -> dict:
@@ -292,9 +289,6 @@ class CodexFile:
             return dict(tomllib.loads(f.read_text(encoding="utf8")).get("mcp_servers") or {})
         except (OSError, tomllib.TOMLDecodeError):
             return {}
-
-    def tracked(self, folder: Path) -> bool:
-        return git_tracked(folder, self.rel)
 
     @staticmethod
     def block(name: str, cfg: dict) -> str:
@@ -393,9 +387,6 @@ class OpenCodeGlobal(OpenCodeFile):
     def file(self, folder=None) -> Path:
         return self.config_dir / "opencode.json"
 
-    def tracked(self, folder=None) -> bool:
-        return False
-
     def _load(self, folder=None):
         if not self.file().exists() and (self.config_dir / "opencode.jsonc").exists():
             raise McpError("the global OpenCode config is opencode.jsonc; add MCP servers there by hand")
@@ -407,9 +398,6 @@ class CodexGlobal(CodexFile):
 
     def file(self, folder=None) -> Path:
         return self.global_config
-
-    def tracked(self, folder=None) -> bool:
-        return False
 
     def _trust(self, folder) -> None:
         pass
@@ -480,9 +468,6 @@ class GeminiGlobal(GeminiFile):
     def file(self, folder=None) -> Path:
         return self.gemini_home / "settings.json"
 
-    def tracked(self, folder=None) -> bool:
-        return False
-
 
 def default_adapters(claude_json: Path, claude_cli: Path, codex_global: Path, gemini: bool = False) -> dict:
     a = {"claude": ClaudeLocal(claude_json, claude_cli), "opencode": OpenCodeFile(),
@@ -517,16 +502,20 @@ def desired(data: dict, folder) -> dict[str, list[str]]:
 
 
 class Tracked:
-    """Lazy per-folder cache of 'is this client's file tracked by git'."""
+    """Is this client's file tracked by git? Asks git once per folder, for
+    every client, and only when somebody asks."""
 
     def __init__(self, folder: Path, adapters: dict):
-        self.folder, self.adapters, self.cache = folder, adapters, {}
+        self.folder, self.adapters = folder, adapters
+        self.files: set[str] | None = None
 
     def __call__(self, client: str) -> bool:
-        if client not in self.cache:
-            a = self.adapters[client]
-            self.cache[client] = bool(a.rel) and a.tracked(self.folder)
-        return self.cache[client]
+        rel = self.adapters[client].rel
+        if not rel:
+            return False
+        if self.files is None:
+            self.files = git_tracked(self.folder, sorted({a.rel for a in self.adapters.values() if a.rel}))
+        return rel in self.files
 
 
 def actual(folder: Path, catalog: Catalog, adapters: dict, tracked: Tracked | None = None) -> dict[str, dict[str, str]]:
@@ -543,14 +532,15 @@ def actual(folder: Path, catalog: Catalog, adapters: dict, tracked: Tracked | No
     return out
 
 
-def plan(data: dict, folder, catalog: Catalog, adapters: dict, off: dict | None = None) -> dict:
+def plan(data: dict, folder, catalog: Catalog, adapters: dict, off: dict | None = None,
+         tracked: Tracked | None = None) -> dict:
     """off: adapters of agents that are switched off; entries this program
     manages there (name in the catalog, file not tracked by git) are removed."""
     folder = Path(folder)
     res = {"mcp_add": [], "mcp_remove": [], "mcp_conflicts": [], "mcp_missing": [], "mcp_warnings": []}
     if not folder.is_dir():
         return res
-    tracked = Tracked(folder, adapters)
+    tracked = tracked or Tracked(folder, adapters)
     want, have = desired(data, folder), actual(folder, catalog, adapters, tracked)
     for name in sorted(want):
         if name not in catalog:
