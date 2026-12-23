@@ -189,6 +189,14 @@ class Stack(Env):
         self.assertIn("similar", s[1]["why"])
         self.assertEqual(insights.suggest_packs([], data, {}), [])
 
+    def test_a_shared_language_alone_suggests_nothing(self):
+        data = {"packs": {"printer": {"paths": ["/x/a"], "skills": []}, "python": {"paths": [], "skills": []}}}
+        by_folder = {core.norm("/x/a"): ["python", "docker", "fastapi"]}
+        # a language still matches a pack named after it
+        self.assertEqual([x["pack"] for x in insights.suggest_packs(["python", "docker"], data, by_folder)], ["python"])
+        s = insights.suggest_packs(["python", "fastapi"], data, by_folder)
+        self.assertEqual({x["pack"] for x in s}, {"python", "printer"})
+
     def test_scan_finds_repos_with_tags_and_suggestions(self):
         app = self.proj.parent / "shop"
         app.mkdir()
