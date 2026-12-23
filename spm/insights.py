@@ -298,6 +298,9 @@ NODE_TAGS = {"react": "react", "next": "next", "vue": "vue", "svelte": "svelte",
              "expo": "expo", "react-native": "react-native", "electron": "electron", "astro": "astro",
              "@nestjs/core": "nestjs", "express": "express", "vite": "vite", "tailwindcss": "tailwind"}
 PY_TAGS = ("django", "fastapi", "flask", "pytorch", "torch", "pandas", "streamlit")
+# languages and tools found in projects of every kind: sharing only these says
+# nothing about what the project is for
+GENERIC = {"node", "typescript", "python", "java", "docker"}
 # words in pack names that mean a tag fits
 FAMILIES = {
     "game": {"unity", "unreal", "godot"}, "gamedev": {"unity", "unreal", "godot"},
@@ -374,7 +377,8 @@ def tags_of(d: Path) -> list[str]:
 def suggest_packs(tags: list[str], data: dict, tags_by_folder: dict[str, list[str]]) -> list[dict]:
     """Packs that fit a project with these tags, best first. A pack fits when
     its name names a tag or a family of the tag (web, game, mobile, ...), or
-    when folders it is attached to share tags with this one."""
+    when folders it is attached to share a tag with this one that says what the
+    project is for (react, unity, ...), not just its language (GENERIC)."""
     from .core import norm
     if not tags:
         return []
@@ -390,7 +394,8 @@ def suggest_packs(tags: list[str], data: dict, tags_by_folder: dict[str, list[st
         elif fam:
             score += 2
             why.append(f"{name} fits {fam[0]}")
-        shared = [x for x in p["paths"] if set(tags_by_folder.get(norm(x), [])) & set(tags)]
+        telling = set(tags) - GENERIC
+        shared = [x for x in p["paths"] if set(tags_by_folder.get(norm(x), [])) & telling]
         if shared:
             score += min(len(shared), 3)
             why.append(f"used by {len(shared)} similar project{'s' if len(shared) != 1 else ''}")
