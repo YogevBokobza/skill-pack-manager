@@ -10,6 +10,8 @@ from __future__ import annotations
 
 import os
 
+from . import worktree
+
 
 def _norm(p) -> str:
     return os.path.normcase(os.path.normpath(os.path.abspath(str(p))))
@@ -38,15 +40,45 @@ def direct(data: dict, folder) -> list[str]:
     return [n for n, p in data["packs"].items() if any(_norm(x) == nf for x in p.get("paths", []))]
 
 
+def spelled(data: dict, path) -> str:
+    """path as packs.json writes it. Git reports real paths, while packs.json
+    can hold the same folder through a link or a Windows short name."""
+    known = [x for p in data["packs"].values() for x in p.get("paths", [])] + list(data.get("folders") or {})
+    n = _norm(path)
+    if any(_norm(x) == n for x in known):
+        return str(path)
+    r = _norm(os.path.realpath(path))
+    return next((x for x in known if _norm(os.path.realpath(x)) == r), str(path))
+
+
+def worktrees(data: dict, folder) -> list[str]:
+    """The git worktrees of folder, as packs.json writes them."""
+    return [spelled(data, wt) for wt in worktree.linked(folder)]
+
+
+def owners(data: dict, folder) -> list:
+    """The folders whose packs and extras apply to folder: itself and, for a
+    git worktree, its main checkout."""
+    main = worktree.main_of(folder)
+    return [folder, spelled(data, main)] if main else [folder]
+
+
+def inherited(data: dict, folder) -> list[str]:
+    """Packs a worktree gets from its main checkout and does not have itself."""
+    own = direct(data, folder)
+    return [n for o in owners(data, folder)[1:] for n in direct(data, o) if n not in own]
+
+
 def active(data: dict, folder) -> list[str]:
-    """Packs a folder gets: the ones attached to it and the ones they include."""
-    return expand(data, direct(data, folder))
+    """Packs a folder gets: the ones attached to it (or, for a worktree, to its
+    main checkout) and the ones they include."""
+    return expand(data, direct(data, folder) + inherited(data, folder))
 
 
 def brought_by(data: dict, folder) -> dict[str, list[str]]:
     """Packs a folder gets only through includes -> the attached packs that
     bring each one."""
-    attached = direct(data, folder)
+    attached = direct(data, folder) + inherited(data, folder)
     out: dict[str, list[str]] = {}
     for a in attached:
         for n in expand(data, [a])[1:]:

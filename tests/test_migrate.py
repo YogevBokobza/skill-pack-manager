@@ -89,6 +89,19 @@ class Migrate(Fixture):
         self.assertNotIn(SECRET, json.dumps(p))
         self.assertIsNone(self.app.settings.load()["mode"])  # dry run changes nothing
 
+    def test_links_in_a_worktree_move_too(self):
+        git = ["git", "-c", "user.email=t@t", "-c", "user.name=t"]
+        subprocess.run([*git, "commit", "-q", "--allow-empty", "-m", "x"], cwd=self.proj, check=True)
+        wt = Path(self.tmp.name) / "wt"
+        subprocess.run([*git, "worktree", "add", "-q", "--detach", str(wt)], cwd=self.proj, check=True)
+        (wt / ".claude/skills").mkdir(parents=True)
+        link = wt / ".claude/skills/alpha"
+        make_junction(self.cc_store / "alpha", link)
+        res = self.app.post("/api/migrate", {"dry": False})
+        self.assertEqual(res["errors"], [])
+        self.assertEqual(classify(link, self.local.store), "managed")
+        self.assertEqual((self.cc_store / "alpha/refs/a.md").read_text(), "keep me")
+
     def test_apply(self):
         res = self.app.post("/api/migrate", {"dry": False})
         self.assertEqual(res["errors"], [])

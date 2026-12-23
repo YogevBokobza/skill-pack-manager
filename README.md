@@ -49,6 +49,9 @@ in which folder and for which agent. Nothing happens until you press Apply.
   **Test…** checks the router: the AI plays an agent that sees only the
   router's description, then its index, and the app reports for which
   requests it opened the router and which skill it picked.
+- **Git worktrees.** A worktree gets the packs, extra skills and MCP servers of
+  its main checkout. The folder's page lists its worktrees, and one Sync covers
+  them all.
 - **Status per folder.** Each skill and MCP server shows whether it is in place
   for every agent, missing, conflicting with a project file, or left over. One
   click syncs a folder that drifted.
@@ -406,6 +409,26 @@ rights needed), symlinks on macOS and Linux. Updating a skill in the store
 updates it everywhere. The links and the project config files the app creates
 are added to the repository's `.git/info/exclude`, so they never appear in
 `git status`.
+
+### Git worktrees
+
+A worktree of a folder in `packs.json` needs no entry of its own: it gets what
+the main checkout gets, plus anything attached to the worktree itself. Nothing
+is linked when you create one. The folder shows its worktrees as out of sync,
+and **Sync** (or `spm sync` in the worktree) links them after the usual preview.
+Use in a worktree counts for the project in the Usage tab.
+
+- Claude Code keeps local-scope MCP servers under the main checkout and reads
+  them in every worktree. The app follows that: a worktree never removes a server
+  from that shared list. If you attach a server to one worktree only, Claude Code
+  sees it in all of them.
+- On Windows, links inside a worktree are symlinks when Windows allows them
+  (Developer Mode or admin rights), because `git worktree remove` deletes those.
+  Otherwise they are junctions, and `git worktree remove` leaves the skills
+  folders behind. You can delete what is left; the skills in the store are
+  not affected.
+- Worktrees of a bare repository have no main checkout, so attach packs to
+  them one by one.
 
 ### packs.json
 

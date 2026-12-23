@@ -19,6 +19,7 @@ elsewhere belong to the project and are never touched.
 from __future__ import annotations
 
 import copy
+import functools
 import json
 import os
 import re
@@ -28,12 +29,13 @@ import subprocess
 import sys
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from . import insights, mcp, packset, repo, router, usage
+from . import insights, mcp, packset, repo, router, usage, worktree
 from .osinfo import (APP_ROOT, HOME, NO_WINDOW, PROJECT_SKILL_DIRS as SKILL_DIRS, claude_cli, data_dir,
-                     default_scan_roots, is_link, make_junction)
+                     default_scan_roots, is_link, make_junction, make_worktree_link)
 from .sources import CcSwitchSource
 
 EXTRA = "+extra"
@@ -192,6 +194,9 @@ def exclude_file(folder: Path) -> Path | None:
 
 
 def update_excludes(folder: Path, add: set[str], remove: set[str]) -> None:
+    # worktrees share one exclude file: a line goes when no checkout needs it
+    remove = {ln for ln in remove if not any(os.path.lexists(d / ln.lstrip("/")) for d in worktree.others(folder))} \
+        if remove else remove
     ex = exclude_file(folder)
     if ex is None:
         return
@@ -269,8 +274,10 @@ def desired(data: dict, folder) -> dict[str, list[str]]:
         if not r or r.get("mode", "instead") == "alongside":
             for s in p["skills"]:
                 out.setdefault(s, []).append(name)
-    for s in extras_of(data, folder):
-        out.setdefault(s, []).append(EXTRA)
+    for owner in packset.owners(data, folder):
+        for s in extras_of(data, owner):
+            if EXTRA not in out.setdefault(s, []):
+                out[s].append(EXTRA)
     return out
 
 
@@ -330,10 +337,11 @@ def plan(data: dict, folder, store, dirs: tuple[str, ...] = SKILL_DIRS, have: di
         if not stores.exists(s):
             res["missing"].append(s)
             continue
+        src = str(stores.src(s))
         for rel in dirs:
             kind = have.get(s, {}).get(rel)
             if kind is None:
-                res["add"].append([rel, s, str(stores.src(s))])
+                res["add"].append([rel, s, src])
             elif kind != "managed":
                 res["conflicts"].append([rel, s, kind])
     for s, places in sorted(have.items()):
@@ -348,6 +356,7 @@ def plan(data: dict, folder, store, dirs: tuple[str, ...] = SKILL_DIRS, have: di
 def apply_plan(p: dict, store) -> list[str]:
     folder = Path(p["folder"])
     roots = Stores(store) if isinstance(store, Path) else store
+    link = make_worktree_link if worktree.main_of(folder) else make_junction
     log, add_ex, rm_ex = [], set(), set()
     for rel, s, *target in p["add"]:
         (folder / rel).mkdir(parents=True, exist_ok=True)
@@ -357,7 +366,7 @@ def apply_plan(p: dict, store) -> list[str]:
         src = Path(target[0]) if target else roots.src(s)
         if not any(real(src.parent) == real(r) for r in _roots(roots)):
             raise UnsafeRemoval(f"refusing to link outside the store: {src}")
-        make_junction(src, dst)
+        link(src, dst)
         add_ex.add(f"/{rel}/{s}")
         log.append(f"linked {rel}/{s}")
     for rel, s in p["remove"]:
@@ -653,7 +662,8 @@ class Model:
                 self.stores.pending.add(router_name(args["pack"]))
             try:
                 seen, folders = set(), []
-                for f in touched:
+                # a change to a project reaches its worktrees too
+                for f in [x for t in touched for x in (t, *packset.worktrees(before, t))]:
                     if norm(f) not in seen:
                         seen.add(norm(f))
                         folders.append(f)
@@ -820,11 +830,16 @@ class Model:
         catalog = catalog or self.mcp_catalog()
         tracked = mcp.Tracked(f, self.adapters)
         p = self.full_plan(data, f, catalog, have, tracked)
-        return {"folder": folder, "exists": f.is_dir(), "packs": packs_of(data, f),
-                "via": [n for n in packset.active(data, f) if n not in packs_of(data, f)],
+        own, inherited = packs_of(data, f), packset.inherited(data, f)
+        main = next(iter(packset.owners(data, f)[1:]), None)
+        return {"folder": folder, "exists": f.is_dir(), "packs": own,
+                "via": [n for n in packset.active(data, f) if n not in own and n not in inherited],
+                "worktree_of": main, "inherited": inherited,
+                "inherited_extras": extras_of(data, main) if main else [],
                 "via_from": packset.brought_by(data, f),
                 "manifest": share_summary(data, f),
                 "extras": extras_of(data, f), "mcp_extras": mcp_extras_of(data, f), "skills": skills,
+                "inherited_mcp": mcp_extras_of(data, main) if main else [],
                 "mcp": self.mcp_view(data, f, catalog, p, tracked),
                 "cost": insights.folder_cost(self, data, f) if cost else {},
                 "in_sync": not (p["add"] or p["remove"] or p["mcp_add"] or p["mcp_remove"]), "plan": p}
@@ -871,7 +886,8 @@ class Model:
                             "via_from": v["via_from"],
                             "extras": v["extras"], "mcp_extras": v["mcp_extras"],
                             "mcp": [m["name"] for m in v["mcp"] if m["sources"]],
-                            "in_sync": v["in_sync"], "counts": counts})
+                            "in_sync": v["in_sync"], "counts": counts,
+                            "worktrees": self.worktrees(data, path, catalog)})
         packs = [{"name": n, "skills": p["skills"], "mcp": p.get("mcp", []), "paths": p["paths"],
                   "includes": packset.includes(data, n),
                   "included_by": [x for x in data["packs"] if n in packset.includes(data, x)],
@@ -895,6 +911,21 @@ class Model:
                 "config": {"packs": str(self.cfg.packs), "store": str(self.store),
                            "data": str(self.cfg.data_dir),
                            "scan_roots": [str(r) for r in self.cfg.scan_roots]}}
+
+    def worktrees(self, data: dict, folder: str, catalog: mcp.Catalog) -> list[dict]:
+        """The folder's git worktrees and whether each has what it should."""
+        def in_sync(wt: str) -> bool:
+            p = plan(data, wt, self.stores, self.skill_dirs)
+            if p["add"] or p["remove"]:
+                return False
+            p = mcp.plan(data, wt, catalog, self.adapters, self.off_adapters())
+            return not (p["mcp_add"] or p["mcp_remove"])
+
+        found = packset.worktrees(data, folder)
+        if not found:
+            return []
+        with ThreadPoolExecutor(8) as pool:  # each one waits for a git process
+            return [{"folder": wt, "in_sync": ok} for wt, ok in zip(found, pool.map(in_sync, found))]
 
     # ----------------------------------------------------------------- scan
 
@@ -964,7 +995,8 @@ class Model:
                     found.append({"folder": str(root), "kind": kind, "tags": tags,
                                   "subdir": sub.name if sub else None,
                                   "worktree": (root / ".git").is_file(),
-                                  "packs": packs_of(data, root), "extras": extras_of(data, root),
+                                  "packs": packs_of(data, root) + packset.inherited(data, root),
+                                  "extras": extras_of(data, root),
                                   "has_links": links or has_links(root),
                                   "manifest": (root / ".skillpacks.json").is_file()})
                     continue  # a project's own subfolders are not separate projects
@@ -992,6 +1024,13 @@ class Model:
         names = set(skills) | set(by_name)
         raw = usage.collect(names, self.cfg.home, self.cfg.gemini_home if "gemini" in self.agents else None,
                             set(self.agents))
+        data = self.load()
+
+        @functools.cache
+        def project(cwd: str) -> str:
+            main = worktree.project_of(cwd)
+            return cwd if main == cwd else packset.spelled(data, main)
+
         out: dict = {"_since": raw.pop("_since", None)}
         raw.pop("_counted", None)
         for name, u in raw.items():
@@ -1008,6 +1047,7 @@ class Model:
                     cur[key][k] = cur[key].get(k, 0) + n
             merged = {f: [n, last] for f, n, last in cur["folders"]}
             for f, n, last in u["folders"]:
+                f = project(f)  # work in a worktree is work on the project
                 m = merged.setdefault(f, [0, "?"])
                 m[0] += n
                 m[1] = last if m[1] == "?" or (last != "?" and last > m[1]) else m[1]

@@ -383,6 +383,9 @@ function statusDot(f) {
   return h("span", { class: "dot", style: `background:${c}`, title: t });
 }
 
+// Git worktrees of a folder get its packs too; how many still lack something
+const lateWorktrees = f => (f.worktrees || []).filter(w => !w.in_sync).length;
+
 function listTools(placeholder, extra) {
   const inp = h("input", { placeholder, value: S.filter, style: "flex:1",
     oninput: e => { S.filter = e.target.value; render(); setTimeout(() => { const i = document.querySelector(".listtools input"); i.focus(); i.setSelectionRange(i.value.length, i.value.length); }); } });
@@ -395,7 +398,7 @@ function renderFolders() {
   const items = S.state.folders.filter(f => !q || f.folder.toLowerCase().includes(q) || [...f.packs, ...(f.via || [])].join(" ").includes(q));
   fill($("list"), 
     listTools("Filter folders", h("span", { class: "row", style: "flex-wrap:nowrap" },
-      S.state.folders.some(f => f.exists && !f.in_sync) ? h("button", { class: "btn", title: "Sync every folder that is out of sync, with one preview", onclick: () => op("sync_all", {}, "Sync all folders") }, "Sync all") : null,
+      S.state.folders.some(f => f.exists && (!f.in_sync || lateWorktrees(f))) ? h("button", { class: "btn", title: "Sync every folder that is out of sync, with one preview", onclick: () => op("sync_all", {}, "Sync all folders") }, "Sync all") : null,
       h("button", { class: "btn primary", onclick: addFolder }, "+ Folder"))),
     ...items.map(f => h("div", { class: "item" + (S.folder === f.folder ? " sel" : ""), role: "button", tabindex: "0", "aria-label": f.folder, onclick: () => selectFolder(f.folder), onkeydown: e => { if (e.key === "Enter") selectFolder(f.folder); } },
       h("div", { class: "t" }, statusDot(f), base(f.folder)),
@@ -403,6 +406,7 @@ function renderFolders() {
       h("div", { class: "chips" }, ...f.packs.map(p => h("span", { class: "chip" }, p)),
         ...(f.via || []).map(p => viaChip(p, f.via_from)),
         f.extras.length ? h("span", { class: "chip" }, `+${f.extras.length} extra`) : null,
+        f.worktrees.length ? h("span", { class: "chip" + (lateWorktrees(f) ? " b-warn" : ""), title: lateWorktrees(f) ? `${lateWorktrees(f)} out of sync` : "in sync" }, plural(f.worktrees.length, "worktree")) : null,
         f.mcp.length ? h("span", { class: "chip", title: f.mcp.join(", ") }, `${f.mcp.length} MCP`) : null))),
     items.length ? null : h("div", { class: "empty" }, "No folders"));
   renderFolderDetail();
@@ -501,7 +505,8 @@ function renderFolderDetail() {
         h("div", { class: "stat" }, h("b", { class: bad ? "b-warn" : "b-ok" }, bad), h("span", {}, "out of sync"))));
   }
   const f = v.folder;
-  const [sel, nopts] = packSelect(v.packs, guessPack(f));
+  const [sel, nopts] = packSelect([...v.packs, ...v.inherited], guessPack(f));
+  const wts = (S.state.folders.find(x => x.folder === f) || {}).worktrees || [];
   const counts = {};
   v.skills.forEach(s => counts[s.status] = (counts[s.status] || 0) + 1);
   const q = S.filter.toLowerCase();
@@ -509,26 +514,35 @@ function renderFolderDetail() {
     h("div", { class: "row" }, h("h2", { style: "flex:1" }, f),
       h("button", { class: "btn", onclick: () => guard(() => api("/api/open", { path: f })) }, "Open folder"),
       v.packs.length ? h("button", { class: "btn", title: "Write .skillpacks.json so people who clone this repository get the same packs", onclick: () => writeManifest(v) }, "Share in repo…") : null,
-      v.in_sync ? null : h("button", { class: "btn primary", onclick: () => op("sync", { folder: f }, "Sync folder") }, "Sync")),
+      v.in_sync && !wts.some(w => !w.in_sync) ? null : h("button", { class: "btn primary", onclick: () => op("sync", { folder: f }, "Sync folder") }, "Sync")),
+    v.worktree_of ? h("p", { class: "muted" }, "A git worktree of ", h("a", { href: "#", onclick: e => { e.preventDefault(); guard(() => openFolder(v.worktree_of)); } }, v.worktree_of),
+      ". It gets that folder's packs, extra skills and MCP servers, plus its own.") : null,
     v.cost && v.cost.claude ? h("div", { class: "costline", title: "Estimated tokens of skill names and descriptions each agent lists in every session here, global skills included" },
       "Skill listings per session: ", agents().map(a => `${CLIENT_LABEL[a]} ≈ ${num(v.cost[a].tokens)} tokens (${plural(v.cost[a].count, "skill")})`).join(" · "),
       " · ", h("a", { href: "#", onclick: e => { e.preventDefault(); S.tab = "usage"; S.usageView = "cost"; render(); loadInsights(); } }, "details")) : null,
     v.exists ? null : h("p", { class: "b-bad" }, "This folder does not exist any more. Detach its packs to clean up packs.json."),
-    S.newFolder === f ? h("p", { class: "muted" }, "New folder: attach a pack or add a skill to start managing it.") : null,
+    S.newFolder === f && !v.inherited.length ? h("p", { class: "muted" }, "New folder: attach a pack or add a skill to start managing it.") : null,
     manifestCard(v),
     h("h3", {}, "Packs"),
     h("div", { class: "chips" }, ...v.packs.map(p => h("span", { class: "chip" }, p,
       h("button", { title: "Detach", onclick: () => op("detach", { pack: p, folder: f }, `Detach ${p}`) }, "×"))),
+      ...v.inherited.map(p => h("span", { class: "chip via", title: `Attached to ${v.worktree_of}; detach it there` }, `${p} (from the main checkout)`)),
       ...(v.via || []).map(p => viaChip(p, v.via_from, true)),
-      v.packs.length ? null : h("span", { class: "muted" }, "none")),
+      v.packs.length || v.inherited.length ? null : h("span", { class: "muted" }, "none")),
     nopts ? h("div", { class: "row", style: "margin-top:10px" }, sel,
       h("button", { class: "btn", onclick: () => op("attach", { pack: sel.value, folder: f }, `Attach ${sel.value}`) }, "Attach pack")) : null,
     h("h3", {}, "Extra skills (this folder only)"),
     h("div", { class: "chips" }, ...v.extras.map(s => h("span", { class: "chip" }, s,
       h("button", { title: "Remove", onclick: () => op("extra_remove", { folder: f, skill: s }, `Remove ${s}`) }, "×"))),
-      v.extras.length ? null : h("span", { class: "muted" }, "none")),
+      ...v.inherited_extras.filter(s => !v.extras.includes(s)).map(s => h("span", { class: "chip via", title: `An extra skill of ${v.worktree_of}` }, `${s} (from the main checkout)`)),
+      v.extras.length || v.inherited_extras.length ? null : h("span", { class: "muted" }, "none")),
     h("div", { style: "margin-top:10px" }, skillAdder("Add skill", s => op("extra_add", { folder: f, skill: s }, `Add ${s}`))),
     v.exists ? mcpSection(v) : null,
+    wts.length ? h("h3", {}, `Worktrees (${wts.length})`) : null,
+    wts.length ? h("p", { class: "muted" }, "Git worktrees of this project get the same skills and MCP servers. Sync covers them too.") : null,
+    ...wts.map(w => h("div", { class: "row", style: "margin-bottom:6px" },
+      h("a", { href: "#", onclick: e => { e.preventDefault(); guard(() => openFolder(w.folder)); } }, w.folder),
+      h("span", { class: w.in_sync ? "b-ok" : "b-warn" }, w.in_sync ? "in sync" : "out of sync"))),
     h("h3", {}, `Skills in this folder (${v.skills.length})`),
     h("div", { class: "legend" }, ...Object.entries(counts).map(([k, n]) => h("span", { class: STATUS[k][1] }, `${n} ${STATUS[k][0]}`))),
     h("div", { class: "row", style: "margin:10px 0" }, h("input", { placeholder: "Filter skills", value: S.filter, style: "width:260px",
