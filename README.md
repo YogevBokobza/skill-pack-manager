@@ -257,7 +257,8 @@ MCP servers. You can run the migration again later to pick up anything new.
 counts Skill tool calls and slash commands (Claude Code), the skill tool
 (OpenCode), `SKILL.md` reads (Codex), `activate_skill` calls (Gemini CLI), and reads of
 `using-<pack>/references/<name>/<name>.md`, which is how agents open a skill
-behind a router. Nothing is sent anywhere. Claude Code deletes old session logs
+behind a router. A session that OpenCode ran through Claude Code is in both logs;
+its calls count once, as OpenCode. Nothing is sent anywhere. Claude Code deletes old session logs
 after 30 days by default, so the tab shows how far back the logs go, and "not
 used" never claims more than that.
 
