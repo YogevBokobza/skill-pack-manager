@@ -139,14 +139,18 @@ def _roots(store) -> tuple[Path, ...]:
     return (store,)
 
 
-def classify(entry: Path, store) -> str:
-    """managed | foreign | own. store: a Path, a tuple of Paths, or Stores."""
-    if is_link(entry):
-        parent = real(Path(os.path.realpath(entry)).parent)
-        if any(parent == real(r) for r in _roots(store)):
-            return "managed"
-        return "foreign"
-    return "own"
+def classify(entry: Path, store, ours: set[str] | None = None) -> str:
+    """managed | foreign | own. store: a Path, a tuple of Paths, or Stores.
+    ours: real_roots(store), when classifying many entries in one go."""
+    if not is_link(entry):
+        return "own"
+    # realpath resolves every component, so the target's parent needs no second pass
+    parent = norm(Path(os.path.realpath(entry)).parent)
+    return "managed" if parent in (real_roots(store) if ours is None else ours) else "foreign"
+
+
+def real_roots(store) -> set[str]:
+    return {real(r) for r in _roots(store)}
 
 
 def real(p) -> str:
@@ -298,20 +302,21 @@ def skill_dirs_for(agents) -> tuple[str, ...]:
 def actual(folder: Path, store) -> dict[str, dict[str, str]]:
     """skill -> {skill dir: managed|foreign|own}; includes the hidden dir"""
     out: dict[str, dict[str, str]] = {}
+    ours = real_roots(store)
     for rel in (*SKILL_DIRS, HIDDEN_DIR):
         d = folder / rel
         if not d.is_dir():
             continue
         for entry in d.iterdir():
             if entry.is_dir() or is_link(entry):
-                out.setdefault(entry.name, {})[rel] = classify(entry, store)
+                out.setdefault(entry.name, {})[rel] = classify(entry, store, ours)
     return out
 
 
-def plan(data: dict, folder, store, dirs: tuple[str, ...] = SKILL_DIRS) -> dict:
+def plan(data: dict, folder, store, dirs: tuple[str, ...] = SKILL_DIRS, have: dict | None = None) -> dict:
     """Links to add and remove so the folder matches packs.json. dirs: the
     skill folders of the agents that are on; managed links in the others are
-    removed (an agent was switched off)."""
+    removed (an agent was switched off). have: actual(folder, store), if known."""
     stores = store if isinstance(store, Stores) else Stores(store)
     folder = Path(folder)
     want = desired(data, folder)
@@ -320,7 +325,7 @@ def plan(data: dict, folder, store, dirs: tuple[str, ...] = SKILL_DIRS) -> dict:
     if not folder.is_dir():
         res["warnings"].append("folder does not exist; nothing will be linked")
         return res
-    have = actual(folder, stores)
+    have = actual(folder, stores) if have is None else have
     for s in sorted(want):
         if not stores.exists(s):
             res["missing"].append(s)
@@ -623,9 +628,10 @@ class Model:
     def mcp_catalog(self) -> mcp.Catalog:
         return self.source.mcp_catalog()
 
-    def full_plan(self, data: dict, folder, catalog: mcp.Catalog) -> dict:
-        return plan(data, folder, self.stores, self.skill_dirs) | \
-            mcp.plan(data, folder, catalog, self.adapters, self.off_adapters())
+    def full_plan(self, data: dict, folder, catalog: mcp.Catalog, have: dict | None = None,
+                  tracked: mcp.Tracked | None = None) -> dict:
+        return plan(data, folder, self.stores, self.skill_dirs, have) | \
+            mcp.plan(data, folder, catalog, self.adapters, self.off_adapters(), tracked)
 
     def apply_full(self, p: dict, catalog: mcp.Catalog) -> list[str]:
         folder = Path(p["folder"])
@@ -788,7 +794,8 @@ class Model:
                         "registered": r.get("registered", True)})
         return out
 
-    def folder_view(self, data: dict, folder: str, catalog: mcp.Catalog | None = None) -> dict:
+    def folder_view(self, data: dict, folder: str, catalog: mcp.Catalog | None = None, cost: bool = True) -> dict:
+        """cost: include the context cost, which reads every listed SKILL.md."""
         f = Path(folder)
         want, hide = desired(data, f), routed(data, f)
         have = actual(f, self.stores) if f.is_dir() else {}
@@ -811,20 +818,22 @@ class Model:
                            "router": s.endswith("-router") and s in want and (self.stores.routers / s).is_dir(),
                            "dirs": all_places})
         catalog = catalog or self.mcp_catalog()
-        p = self.full_plan(data, f, catalog)
+        tracked = mcp.Tracked(f, self.adapters)
+        p = self.full_plan(data, f, catalog, have, tracked)
         return {"folder": folder, "exists": f.is_dir(), "packs": packs_of(data, f),
                 "via": [n for n in packset.active(data, f) if n not in packs_of(data, f)],
                 "via_from": packset.brought_by(data, f),
                 "manifest": share_summary(data, f),
                 "extras": extras_of(data, f), "mcp_extras": mcp_extras_of(data, f), "skills": skills,
-                "mcp": self.mcp_view(data, f, catalog, p), "cost": insights.folder_cost(self, data, f),
+                "mcp": self.mcp_view(data, f, catalog, p, tracked),
+                "cost": insights.folder_cost(self, data, f) if cost else {},
                 "in_sync": not (p["add"] or p["remove"] or p["mcp_add"] or p["mcp_remove"]), "plan": p}
 
-    def mcp_view(self, data: dict, f: Path, catalog: mcp.Catalog, p: dict) -> list[dict]:
+    def mcp_view(self, data: dict, f: Path, catalog: mcp.Catalog, p: dict, tracked: mcp.Tracked) -> list[dict]:
         if not f.is_dir():
             return []
         want = mcp.desired(data, f)
-        have = mcp.actual(f, catalog, self.adapters)
+        have = mcp.actual(f, catalog, self.adapters, tracked)
         skipped = {(w.split(" skipped for ")[0], w.split(" skipped for ")[1].split(":")[0])
                    for w in p["mcp_warnings"] if " skipped for " in w}
         out = []
@@ -854,7 +863,7 @@ class Model:
         catalog = self.mcp_catalog()
         folders = []
         for path in all_folders(data):
-            v = self.folder_view(data, path, catalog)
+            v = self.folder_view(data, path, catalog, cost=False)
             counts: dict[str, int] = {}
             for s in v["skills"] + v["mcp"]:
                 counts[s["status"]] = counts.get(s["status"], 0) + 1
