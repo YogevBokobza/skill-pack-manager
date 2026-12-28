@@ -157,7 +157,9 @@ class Cli:
     def known(self, f: str) -> str:
         """The spelling packs.json uses for f, if it has one."""
         from .core import all_folders, norm
-        return next((x for x in all_folders(self.m.load()) if norm(x) == norm(f)), f)
+        from .packset import spelled
+        data = self.m.load()  # folder() resolved links and short names; packs.json may hold those
+        return next((x for x in all_folders(data) if norm(x) == norm(f)), None) or spelled(data, f)
 
     def dispatch(self) -> int:
         return getattr(self, "c_" + self.a.cmd.replace("-", "_"))()

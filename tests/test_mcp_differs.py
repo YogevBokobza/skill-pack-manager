@@ -6,7 +6,7 @@ import sqlite3
 import tomllib
 import unittest
 
-from spm import mcp
+from spm import core, mcp
 from spm.core import Model, OpError
 from tests.test_core import git
 from tests.test_mcp import SECRET, FakeClaude, McpEnv
@@ -135,6 +135,16 @@ class Differs(McpEnv):
         out = io.StringIO()
         run(["status", str(self.proj)], app=App(self.cfg), out=out)
         self.assertIn("differs from catalog", out.getvalue())
+
+    def test_cli_knows_a_folder_listed_through_a_link(self):
+        from spm.cli import run
+        from spm.server import App
+        link = self.proj.parent / "link"
+        core.make_junction(self.proj, link)
+        self.m.run("attach", {"pack": "one", "folder": str(link)}, dry=False)
+        out = io.StringIO()
+        run(["status", str(link)], app=App(self.cfg), out=out)  # the CLI resolves its argument
+        self.assertIn("packs: one", out.getvalue())
 
 
 class Fields(unittest.TestCase):
