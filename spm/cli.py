@@ -583,11 +583,11 @@ class Cli:
 
 STATUS = {"ok": "linked", "missing": "not linked yet", "partial": "partly linked", "conflict": "name conflict",
           "stray": "linked, no pack wants it", "own": "project's own", "routed": "behind the router",
-          "unknown": "not in the catalog"}
+          "unknown": "not in the catalog", "differs": "differs from catalog"}
 
 
 def changes(res: dict) -> int:
-    return sum(len(p["add"]) + len(p["remove"]) + len(p["mcp_add"]) + len(p["mcp_remove"]) for p in res["plans"])
+    return sum(len(p[k]) for p in res["plans"] for k in ("add", "remove", "mcp_add", "mcp_remove", "mcp_update"))
 
 
 def plan_lines(res: dict) -> list[str]:
@@ -606,6 +606,8 @@ def plan_lines(res: dict) -> list[str]:
             lines.append(f"add MCP {', '.join(madd)}")
         if mrem:
             lines.append(f"remove MCP {', '.join(mrem)}")
+        lines += [f"MCP {n} ({c}) differs from the catalog in {', '.join(fields)}, "
+                  + ("updated" if [c, n] in p["mcp_update"] else "left as is") for c, n, fields in p["mcp_differs"]]
         lines += [f"{rel}/{s}: the project has its own {kind}, left as is" for rel, s, kind in p["conflicts"]]
         if p["missing"]:
             lines.append(f"not in the store, skipped: {', '.join(p['missing'])}")
