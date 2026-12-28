@@ -421,6 +421,35 @@ def _prune_folder(data: dict, key: str) -> None:
         del data["folders"][key]
 
 
+def _move_folder(data: dict, old: str, new: str) -> list[str]:
+    """Point every entry of old (packs and extras) at new, where the project is
+    now. If new has entries already, the two sets are combined."""
+    if norm(old) not in {norm(f) for f in all_folders(data)}:
+        raise OpError(f"folder is not in packs.json: {old!r}")
+    if not Path(new).is_absolute():
+        raise OpError(f"not a full path: {new!r}")
+    new = _check_folder(new)
+    if new == os.path.normpath(old):
+        raise OpError("that is already the folder's path")
+    both = {norm(old), norm(new)}
+    for p in data["packs"].values():
+        p["paths"] = list(dict.fromkeys(new if norm(x) in both else x for x in p["paths"]))
+    if "folders" in data:
+        moved: dict[str, dict] = {}
+        for path, entry in data["folders"].items():
+            key = new if norm(path) in both else path
+            if key in moved:
+                for kind in ("skills", "mcp"):
+                    if entry.get(kind):
+                        moved[key][kind] = list(dict.fromkeys(moved[key].get(kind, []) + entry[kind]))
+            else:
+                moved[key] = entry
+        data["folders"] = moved
+    # An old folder that is still there is cleaned up like a detached one, unless
+    # it is a link to the new place: that would unlink what the project just got
+    return [new, old] if Path(old).is_dir() and real(old) != real(new) else [new]
+
+
 def mutate(data: dict, store: Path, op: str, a: dict, catalog=None) -> list[str]:
     """Change data in place; return the folders whose links may change."""
     packs = data["packs"]
@@ -564,6 +593,8 @@ def mutate(data: dict, store: Path, op: str, a: dict, catalog=None) -> list[str]
             raise OpError(f"pack {a['pack']!r} has no router")
         p.pop("router", None)
         return packset.folders_using(data, a["pack"])
+    if op == "move_folder":
+        return _move_folder(data, a["folder"], a.get("to", ""))
     if op == "sync":
         return [a["folder"]]
     if op == "sync_all":
@@ -671,6 +702,9 @@ class Model:
             finally:
                 self.stores.pending.clear()
             res = {"op": op, "dry": dry, "plans": plans, "warnings": [], "log": [], "errors": []}
+            known = {norm(f) for f in all_folders(before)} - {norm(args.get("folder", ""))}
+            if op == "move_folder" and norm(args["to"]) in known:
+                res["warnings"].append(f"{touched[0]} is already in the list; the two folders' packs and extras are combined")
             if dry:
                 return res
             if op == "router_set":
@@ -684,6 +718,11 @@ class Model:
                 except (mcp.McpError, OSError) as e:
                     # packs.json is saved; a later Sync retries what is missing
                     res["errors"].append(f"{p['folder']}: {e}")
+            if op == "move_folder":
+                try:
+                    self.trust_moved(after, touched[0], catalog)
+                except (mcp.McpError, OSError) as e:
+                    res["errors"].append(f"{touched[0]}: {e}")
             if op in ("router_remove", "delete_pack"):
                 self.routers.delete(args["pack"])  # after its links are gone
             if op in ("pack_add_skill", "pack_remove_skill", "pack_add_skills", "pack_remove_skills") \
@@ -691,6 +730,14 @@ class Model:
                 self.write_router(after, args["pack"], {})  # keep the table in step with the pack
                 res["log"].append(f"router {router_name(args['pack'])} updated")
             return res
+
+    def trust_moved(self, data: dict, folder: str, catalog: mcp.Catalog) -> None:
+        """Codex trusts projects by path. A config.toml that moved along with its
+        project needs no new entry, so nothing else marks the new path trusted."""
+        codex, want = self.adapters.get("codex"), mcp.desired(data, folder)
+        if codex and any(name in want and places.get("codex") == "managed"
+                         for name, places in mcp.actual(Path(folder), catalog, {"codex": codex}).items()):
+            codex.trust(Path(folder))
 
     # -------------------------------------------------------------- routers
 
