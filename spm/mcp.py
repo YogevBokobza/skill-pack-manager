@@ -49,6 +49,21 @@ def toml_str(s: str) -> str:
     return json.dumps(s)  # JSON string escaping is valid TOML basic-string escaping
 
 
+def toml_value(v) -> str:
+    """A value read with tomllib, written back."""
+    if isinstance(v, bool):
+        return "true" if v else "false"
+    if isinstance(v, (int, float)):
+        return repr(v)
+    if isinstance(v, str):
+        return toml_str(v)
+    if isinstance(v, list):
+        return "[" + ", ".join(toml_value(x) for x in v) + "]"
+    if isinstance(v, dict):
+        return "{ " + ", ".join(f"{toml_str(k)} = {toml_value(x)}" for k, x in v.items()) + " }"
+    raise McpError(f"cannot rewrite a TOML value of type {type(v).__name__}; update the entry by hand")
+
+
 def toml_inline(d: dict) -> str:
     return "{ " + ", ".join(f"{toml_str(k)} = {toml_str(str(v))}" for k, v in d.items()) + " }"
 
@@ -114,6 +129,43 @@ class Catalog:
                 "env_keys": sorted((cfg.get("env") or {}).keys()),
                 "header_keys": sorted((cfg.get("headers") or {}).keys()),
                 "global": s["global"], "description": s["description"][:300]}
+
+
+# ------------------------------------------------- entry against the catalog
+
+# the keys this program writes, in any client's spelling; other keys in an entry
+# (a timeout, "enabled") are the user's: not compared, and kept by an update
+OURS = {"type", "command", "args", "env", "environment", "url", "httpUrl", "headers", "http_headers"}
+
+
+def _fields(entry: dict) -> dict:
+    """What an entry runs, the same for every client's spelling."""
+    def plain(x) -> str:  # C:/x and C:\\x run the same file
+        return str(x).replace("\\", "/") if os.name == "nt" else str(x)
+
+    def table(*keys) -> dict:
+        return {str(k): v for key in keys for k, v in (entry.get(key) or {}).items()}
+    cmd = entry.get("command") or []
+    cmd = [cmd, *(entry.get("args") or [])] if isinstance(cmd, str) else cmd
+    return {"command": plain(cmd[0]) if cmd else "", "arguments": [plain(x) for x in cmd[1:]],
+            "environment": {k: plain(v) for k, v in table("env", "environment").items()},
+            "URL": entry.get("httpUrl") or entry.get("url") or "",
+            "transport": "http" if entry.get("httpUrl") else "sse" if entry.get("type") == "sse" else "",
+            "headers": {k: str(v) for k, v in table("headers", "http_headers").items()}}
+
+
+def differs(adapter, cfg: dict, entry) -> list[str]:
+    """Names of the fields where a client's entry is not what the catalog would
+    write. Names only: the values can be secrets."""
+    try:
+        want, have = _fields(adapter.spec(cfg)), _fields(entry)
+    except (KeyError, TypeError, AttributeError):
+        return []  # a shape this program does not write; nothing to say about it
+    return [k for k in want if want[k] != have[k]]
+
+
+def kept(entry: dict) -> dict:
+    return {k: v for k, v in entry.items() if k not in OURS}
 
 
 # ----------------------------------------------------------------- adapters
@@ -184,6 +236,18 @@ class ClaudeLocal:
     def remove(self, folder: Path, name: str) -> None:
         self.run_cli(folder, ["mcp", "remove", "--scope", self.scope, name])
 
+    def update(self, folder: Path, name: str, cfg: dict) -> None:
+        old = self.read(folder)[name]
+        self.remove(folder, name)  # the CLI has no "replace"
+
+        def put(spec):
+            self.run_cli(folder, ["mcp", "add-json", "--scope", self.scope, name, json.dumps(spec)])
+        try:
+            put(self.spec(cfg) | kept(old))
+        except (McpError, OSError, subprocess.TimeoutExpired):
+            put(old)
+            raise
+
     def supports(self, cfg: dict) -> str | None:
         return None
 
@@ -233,6 +297,13 @@ class OpenCodeFile:
     def add(self, folder: Path, name: str, cfg: dict) -> None:
         j = self._load(folder) or {"$schema": "https://opencode.ai/config.json"}
         j.setdefault("mcp", {})[name] = self.spec(cfg)
+        self._save(folder, j)
+
+    key = "mcp"
+
+    def update(self, folder: Path, name: str, cfg: dict) -> None:
+        j = self._load(folder)
+        j[self.key][name] = self.spec(cfg) | kept(j[self.key][name])
         self._save(folder, j)
 
     def remove(self, folder: Path, name: str) -> bool:
@@ -299,6 +370,11 @@ class CodexFile:
             return {}
 
     @staticmethod
+    def spec(cfg: dict) -> dict:
+        """What block() writes, as tomllib reads it back."""
+        return tomllib.loads(CodexFile.block("x", cfg))["mcp_servers"]["x"]
+
+    @staticmethod
     def block(name: str, cfg: dict) -> str:
         lines = [f"[mcp_servers.{toml_str(name)}]"]
         if cfg.get("url"):
@@ -335,6 +411,18 @@ class CodexFile:
         def check(d):
             if name not in d.get("mcp_servers", {}):
                 raise McpError("server missing after write")
+        self._write_checked(f, new, check)
+        self.trust(folder)
+
+    def update(self, folder: Path, name: str, cfg: dict) -> None:
+        f, extra = self.file(folder), kept(self.read(folder)[name])
+        text = drop_toml_tables(f.read_text(encoding="utf8"), name).rstrip()
+        new = (text + "\n\n" if text else "") + self.block(name, cfg) + \
+            "".join(f"{toml_str(k)} = {toml_value(v)}\n" for k, v in extra.items())
+
+        def check(d):
+            if d["mcp_servers"][name] != self.spec(cfg) | extra:
+                raise McpError(f"{name!r} is defined in a form this tool does not edit")
         self._write_checked(f, new, check)
         self.trust(folder)
 
@@ -417,6 +505,7 @@ class GeminiFile(OpenCodeFile):
     a file with comments is never rewritten (the comments would be lost)."""
     name = "gemini"
     rel = ".gemini/settings.json"
+    key = "mcpServers"
 
     def _load(self, folder) -> dict | None:
         f = self.file(folder)
@@ -542,11 +631,14 @@ def actual(folder: Path, catalog: Catalog, adapters: dict, tracked: Tracked | No
 
 
 def plan(data: dict, folder, catalog: Catalog, adapters: dict, off: dict | None = None,
-         tracked: Tracked | None = None) -> dict:
+         tracked: Tracked | None = None, update: str | None = None) -> dict:
     """off: adapters of agents that are switched off; entries this program
-    manages there (name in the catalog, file not tracked by git) are removed."""
+    manages there (name in the catalog, file not tracked by git) are removed.
+    mcp_differs lists entries that are not what the catalog says. They can be
+    the user's edits, so only the server named by update gets rewritten."""
     folder = Path(folder)
-    res = {"mcp_add": [], "mcp_remove": [], "mcp_conflicts": [], "mcp_missing": [], "mcp_warnings": []}
+    res = {"mcp_add": [], "mcp_remove": [], "mcp_conflicts": [], "mcp_missing": [], "mcp_warnings": [],
+           "mcp_differs": [], "mcp_update": []}
     if not folder.is_dir():
         return res
     tracked = tracked or Tracked(folder, adapters)
@@ -559,6 +651,7 @@ def plan(data: dict, folder, catalog: Catalog, adapters: dict, off: dict | None 
     from_main = set(desired(data, main)) if main else set()
     unwanted = any("claude" in places for name, places in have.items() if name not in want)
     elsewhere = {m for wt in worktrees(data, folder) for m in desired(data, wt)} if unwanted else set()
+    entries: dict[str, dict] = {}
     for name in sorted(want):
         if name not in catalog:
             res["mcp_missing"].append(name)
@@ -567,7 +660,16 @@ def plan(data: dict, folder, catalog: Catalog, adapters: dict, off: dict | None 
         for c, a in adapters.items():
             kind = have.get(name, {}).get(c)
             why = a.supports(cfg)
-            if kind == "managed" or (c == "claude" and name in from_main):
+            if c == "claude" and name in from_main:
+                continue
+            if kind == "managed":
+                if c not in entries:
+                    entries[c] = a.read(folder)
+                fields = [] if why else differs(a, cfg, entries[c].get(name))
+                if fields:
+                    res["mcp_differs"].append([c, name, fields])
+                    if name == update:
+                        res["mcp_update"].append([c, name])
                 continue
             if kind in ("own", "locked"):
                 res["mcp_conflicts"].append([c, name, kind])
@@ -603,6 +705,9 @@ def apply(p: dict, folder: Path, catalog: Catalog, adapters: dict) -> tuple[list
             created.add(f"/{a.rel}")
         a.add(folder, name, catalog.config(name))
         log.append(f"MCP {name} added for {c}")
+    for c, name in p["mcp_update"]:
+        adapters[c].update(folder, name, catalog.config(name))
+        log.append(f"MCP {name} updated for {c}")
     for c, name in p["mcp_remove"]:
         a = adapters[c]
         if a.remove(folder, name):

@@ -234,7 +234,7 @@ async function guard(fn) { try { await fn(); } catch (e) { toast(e.message, true
 
 // ------------------------------------------------------------- operations
 function planChanges(res) {
-  return res.plans.reduce((n, p) => n + p.add.length + p.remove.length + p.mcp_add.length + p.mcp_remove.length, 0);
+  return res.plans.reduce((n, p) => n + p.add.length + p.remove.length + p.mcp_add.length + p.mcp_remove.length + p.mcp_update.length, 0);
 }
 function skillsOf(list) { return [...new Set(list.map(x => x[1]))]; }
 const CLIENT_LABEL = { claude: "Claude", opencode: "OpenCode", codex: "Codex", gemini: "Gemini" };
@@ -274,7 +274,7 @@ function showPreview(res, title) {
   const body = $("mbody"); fill(body, h("h2", {}, title));
   for (const w of res.warnings) body.append(h("p", { class: "b-warn" }, w));
   const busy = p => p.add.length || p.remove.length || p.conflicts.length || p.missing.length || p.warnings.length ||
-    p.mcp_add.length || p.mcp_remove.length || p.mcp_conflicts.length || p.mcp_missing.length || p.mcp_warnings.length;
+    p.mcp_add.length || p.mcp_remove.length || p.mcp_differs.length || p.mcp_conflicts.length || p.mcp_missing.length || p.mcp_warnings.length;
   const quiet = res.plans.length > 1 ? res.plans.filter(p => !busy(p)).length : 0;
   if (quiet) body.append(h("p", { class: "muted", style: "font-size:12px" }, `${plural(quiet, "folder")} already in sync, not listed.`));
   for (const p of res.plans) {
@@ -308,6 +308,11 @@ function showPreview(res, title) {
     const madd = mcpByServer(p.mcp_add), mrem = mcpByServer(p.mcp_remove);
     if (madd.length) ul.append(h("li", { class: "b-ok" }, `add MCP: ${madd.join("; ")}`));
     if (mrem.length) ul.append(h("li", { class: "b-bad" }, `remove MCP: ${mrem.join("; ")}`));
+    for (const [c, name, fields] of p.mcp_differs) {
+      const now = p.mcp_update.some(u => u[0] === c && u[1] === name);
+      ul.append(h("li", { class: now ? "b-ok" : "b-warn" }, now ? `update MCP ${name} for ${CLIENT_LABEL[c]}: ${fields.join(", ")}`
+        : `MCP ${name} for ${CLIENT_LABEL[c]}: not the same as in the catalog (${fields.join(", ")}), left as is`));
+    }
     for (const c of p.mcp_conflicts) ul.append(h("li", { class: "b-warn" }, c[2] === "locked"
       ? `MCP ${c[1]} for ${CLIENT_LABEL[c[0]]}: the config file is tracked by git, left as is`
       : `MCP ${c[1]} for ${CLIENT_LABEL[c[0]]}: the project defines its own entry with this name, left as is`));
@@ -378,8 +383,9 @@ function viaChip(p, from, long) {
 }
 
 function statusDot(f) {
-  const c = !f.exists ? "var(--muted)" : f.in_sync && !f.counts.conflict ? "var(--ok)" : "var(--warn)";
-  const t = !f.exists ? "folder missing" : f.in_sync ? (f.counts.conflict ? "has name conflicts" : "in sync") : "out of sync";
+  const c = !f.exists ? "var(--muted)" : f.in_sync && !f.counts.conflict && !f.counts.differs ? "var(--ok)" : "var(--warn)";
+  const t = !f.exists ? "folder missing" : !f.in_sync ? "out of sync" : f.counts.conflict ? "has name conflicts"
+    : f.counts.differs ? "an MCP server differs from the catalog" : "in sync";
   return h("span", { class: "dot", style: `background:${c}`, title: t });
 }
 
@@ -485,8 +491,10 @@ const MSTATUS = {
   ok: ["configured", "b-ok"], missing: ["not configured yet", "b-warn"], partial: ["partly configured", "b-warn"],
   conflict: ["name conflict", "b-bad"], stray: ["configured, no pack wants it", "b-warn"],
   own: ["project's own server", "b-info"], unknown: ["not in the catalog", "b-bad"],
+  differs: ["differs from the catalog", "b-warn"],
 };
-function clientCell(kind) {
+function clientCell(kind, fields) {
+  if (fields) return h("span", { class: "b-warn", title: `not the same as in the catalog: ${fields.join(", ")}` }, "≠ " + fields.join(", "));
   if (kind === "managed") return h("span", { class: "b-ok", title: "managed by this tool" }, "✓");
   if (kind === "own") return h("span", { class: "b-info", title: "the project's own entry" }, "own");
   if (kind === "locked") return h("span", { class: "b-warn", title: "config file is tracked by git; never edited" }, "git-tracked");
@@ -505,8 +513,10 @@ function mcpSection(v) {
       h("tbody", {}, ...v.mcp.map(m => h("tr", {},
         h("td", {}, m.name, m.global.length ? h("div", { class: "b-warn", style: "font-size:11px" }, `also global in ${m.global.map(c => CLIENT_LABEL[c]).join(", ")}`) : null),
         h("td", {}, h("div", { class: "chips", style: "margin:0" }, ...m.sources.map(x => h("span", { class: "chip" }, x === "+extra" ? "extra" : x)))),
-        h("td", {}, h("span", { class: MSTATUS[m.status][1] }, MSTATUS[m.status][0])),
-        ...agents().map(c => h("td", {}, clientCell(m.clients[c]))))))) : null);
+        h("td", {}, h("span", { class: MSTATUS[m.status][1] }, MSTATUS[m.status][0]),
+          Object.keys(m.differs).length ? h("div", { style: "margin-top:4px" }, h("button", { class: "btn", title: "Rewrite this server from the catalog. Settings the catalog does not have, such as timeouts, stay.",
+            onclick: () => op("mcp_update", { folder: f, mcp: m.name }, `Update MCP ${m.name}`) }, "Update…")) : null),
+        ...agents().map(c => h("td", {}, clientCell(m.clients[c], m.differs[c]))))))) : null);
 }
 
 function renderFolderDetail() {

@@ -376,7 +376,16 @@ JSON; the app builds the router file itself.
 | behind the router | Inside the pack's router, reached through its index |
 
 MCP servers use the same states ("configured" instead of "linked"), with a
-column per agent.
+column per agent. They have one more, **differs from the catalog**: the agent has
+the server, but its command, arguments, environment, URL or headers are not the
+ones in the catalog. That happens when you change a server in the catalog after
+you attached it, or edit the agent's file by hand. The app shows which fields
+differ, never their values.
+
+**Sync** leaves such an entry alone, because the difference can be your own edit.
+**Update…** rewrites it from the catalog after a preview, in the folder and its
+worktrees. Settings the catalog does not have, such as Codex timeouts or
+OpenCode's `enabled`, stay as they are.
 
 ## How it works
 

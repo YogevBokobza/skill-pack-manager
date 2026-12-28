@@ -593,6 +593,10 @@ def mutate(data: dict, store: Path, op: str, a: dict, catalog=None) -> list[str]
             raise OpError(f"pack {a['pack']!r} has no router")
         p.pop("router", None)
         return packset.folders_using(data, a["pack"])
+    if op == "mcp_update":
+        if catalog is None or a.get("mcp", "") not in catalog:
+            raise OpError(f"MCP server not in the catalog: {a.get('mcp', '')!r}")
+        return [a["folder"]]
     if op == "move_folder":
         return _move_folder(data, a["folder"], a.get("to", ""))
     if op == "sync":
@@ -669,14 +673,14 @@ class Model:
         return self.source.mcp_catalog()
 
     def full_plan(self, data: dict, folder, catalog: mcp.Catalog, have: dict | None = None,
-                  tracked: mcp.Tracked | None = None) -> dict:
+                  tracked: mcp.Tracked | None = None, update: str | None = None) -> dict:
         return plan(data, folder, self.stores, self.skill_dirs, have) | \
-            mcp.plan(data, folder, catalog, self.adapters, self.off_adapters(), tracked)
+            mcp.plan(data, folder, catalog, self.adapters, self.off_adapters(), tracked, update)
 
     def apply_full(self, p: dict, catalog: mcp.Catalog) -> list[str]:
         folder = Path(p["folder"])
         log = apply_plan(p, self.stores)
-        if p["mcp_add"] or p["mcp_remove"]:
+        if p["mcp_add"] or p["mcp_remove"] or p["mcp_update"]:
             mlog, created, deleted = mcp.apply(p, folder, catalog, {**self.off_adapters(), **self.adapters})
             log += mlog
             if created or deleted:
@@ -698,7 +702,8 @@ class Model:
                     if norm(f) not in seen:
                         seen.add(norm(f))
                         folders.append(f)
-                plans = [self.full_plan(after, f, catalog) for f in folders]
+                update = args["mcp"] if op == "mcp_update" else None
+                plans = [self.full_plan(after, f, catalog, update=update) for f in folders]
             finally:
                 self.stores.pending.clear()
             res = {"op": op, "dry": dry, "plans": plans, "warnings": [], "log": [], "errors": []}
@@ -898,6 +903,9 @@ class Model:
         have = mcp.actual(f, catalog, self.adapters, tracked)
         skipped = {(w.split(" skipped for ")[0], w.split(" skipped for ")[1].split(":")[0])
                    for w in p["mcp_warnings"] if " skipped for " in w}
+        differs = {}
+        for c, name, fields in p["mcp_differs"]:
+            differs.setdefault(name, {})[c] = fields
         out = []
         for name in sorted(set(want) | set(have)):
             clients = have.get(name, {})
@@ -910,11 +918,14 @@ class Model:
                     status = "conflict"
                 else:
                     status = "ok" if set(expected) <= set(managed) else "partial" if managed else "missing"
+                    if status == "ok" and name in differs:
+                        status = "differs"
             elif managed:
                 status = "stray"
             else:
                 status = "own"
             out.append({"name": name, "sources": want.get(name, []), "status": status, "clients": clients,
+                        "differs": differs.get(name, {}),
                         "global": self.on(catalog.servers[name]["global"]) if name in catalog else []})
         return out
 
