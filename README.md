@@ -55,6 +55,8 @@ in which folder and for which agent. Nothing happens until you press Apply.
 - **Status per folder.** Each skill and MCP server shows whether it is in place
   for every agent, missing, conflicting with a project file, or left over. One
   click syncs a folder that drifted.
+- **Move or rename a project.** Click **Change path…** on the folder's page and
+  choose where it is now. Its packs, extra skills and MCP servers stay attached.
 - **Install skills from git** (standalone mode). Paste a repository URL and pick
   the default branch or a release tag. Tags are sorted by version, newest first.
   You see every `SKILL.md` before installing, and the app records the source,
@@ -409,6 +411,22 @@ rights needed), symlinks on macOS and Linux. Updating a skill in the store
 updates it everywhere. The links and the project config files the app creates
 are added to the repository's `.git/info/exclude`, so they never appear in
 `git status`.
+
+### Moved or renamed projects
+
+**Change path…** in a folder's view replaces its path in every pack and in its
+extras, then syncs the new folder. It moves no files. If the change needs links
+or MCP entries, you see the usual preview first.
+
+- If the old folder still exists, the app removes its links and MCP entries
+  from it, as if you detached the packs.
+- If the new folder is already in the list, the two sets of packs and extras are
+  combined. The preview says so.
+- Claude Code keeps MCP servers per path in `~/.claude.json`. The app adds them
+  for the new path. If the old folder is gone, its entry in that file stays,
+  because the `claude` CLI removes entries only from inside the folder.
+- Moving a repository breaks its git worktrees. Run `git worktree repair` with
+  the worktree paths, then **Sync**.
 
 ### Git worktrees
 

@@ -423,6 +423,25 @@ async function addFolder() {
     if (r.folder) await openFolder(r.folder);
   });
 }
+// The project was renamed or moved: point its packs and extras at the new path
+async function changePath(old) {
+  const inp = h("input", { value: old, "aria-label": "New path", style: "flex:1; min-width:0" });
+  let to = null;
+  const ok = await openModal("Change folder path", [
+    h("p", {}, "Renamed or moved the project? Enter where it is now. Its packs, extra skills and MCP servers stay attached."),
+    h("p", { class: "muted", style: "word-break:break-all" }, `Current path: ${old}`),
+    h("div", { class: "row", style: "flex-wrap:nowrap" }, inp,
+      h("button", { class: "btn", onclick: () => guard(async () => { const r = await api("/api/pick-folder", { start: old }); if (r.folder) inp.value = r.folder; }) }, "Choose folder…")),
+    h("p", { class: "muted", style: "font-size:12px" }, "This does not move any files. If the old folder still exists, the app removes its links and MCP entries from there."),
+  ], [{ label: "Cancel" }, { label: "Change path", primary: true, run: async () => {
+    // a dry run first, so a mistyped path keeps this dialog open
+    const pre = await api("/api/op", { op: "move_folder", args: { folder: old, to: inp.value.trim().replace(/^"|"$/g, "") }, dry: true });
+    to = pre.plans[0].folder;
+  } }]);
+  if (!ok || !await op("move_folder", { folder: old, to }, "Change folder path")) return;
+  S.scan = null;  // lists the old path
+  await selectFolder(to);
+}
 async function openFolder(path) {
   path = path.trim().replace(/^"|"$/g, "").replace(/[\\/]+$/, "");
   if (!path) return;
@@ -506,13 +525,14 @@ function renderFolderDetail() {
   }
   const f = v.folder;
   const [sel, nopts] = packSelect([...v.packs, ...v.inherited], guessPack(f));
-  const wts = (S.state.folders.find(x => x.folder === f) || {}).worktrees || [];
+  const listed = S.state.folders.find(x => x.folder === f), wts = (listed || {}).worktrees || [];
   const counts = {};
   v.skills.forEach(s => counts[s.status] = (counts[s.status] || 0) + 1);
   const q = S.filter.toLowerCase();
   fill(d, 
     h("div", { class: "row" }, h("h2", { style: "flex:1" }, f),
       h("button", { class: "btn", onclick: () => guard(() => api("/api/open", { path: f })) }, "Open folder"),
+      listed ? h("button", { class: "btn" + (v.exists ? "" : " primary"), title: "The project was renamed or moved: keep its packs and extras at the new path", onclick: () => changePath(f) }, "Change path…") : null,
       v.packs.length ? h("button", { class: "btn", title: "Write .skillpacks.json so people who clone this repository get the same packs", onclick: () => writeManifest(v) }, "Share in repo…") : null,
       v.in_sync && !wts.some(w => !w.in_sync) ? null : h("button", { class: "btn primary", onclick: () => op("sync", { folder: f }, "Sync folder") }, "Sync")),
     v.worktree_of ? h("p", { class: "muted" }, "A git worktree of ", h("a", { href: "#", onclick: e => { e.preventDefault(); guard(() => openFolder(v.worktree_of)); } }, v.worktree_of),
@@ -520,7 +540,7 @@ function renderFolderDetail() {
     v.cost && v.cost.claude ? h("div", { class: "costline", title: "Estimated tokens of skill names and descriptions each agent lists in every session here, global skills included" },
       "Skill listings per session: ", agents().map(a => `${CLIENT_LABEL[a]} ≈ ${num(v.cost[a].tokens)} tokens (${plural(v.cost[a].count, "skill")})`).join(" · "),
       " · ", h("a", { href: "#", onclick: e => { e.preventDefault(); S.tab = "usage"; S.usageView = "cost"; render(); loadInsights(); } }, "details")) : null,
-    v.exists ? null : h("p", { class: "b-bad" }, "This folder does not exist any more. Detach its packs to clean up packs.json."),
+    v.exists ? null : h("p", { class: "b-bad" }, "This folder does not exist any more. If you renamed or moved it, use Change path. If it is gone for good, detach its packs and remove its extras to clean up packs.json."),
     S.newFolder === f && !v.inherited.length ? h("p", { class: "muted" }, "New folder: attach a pack or add a skill to start managing it.") : null,
     manifestCard(v),
     h("h3", {}, "Packs"),

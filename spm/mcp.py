@@ -336,7 +336,7 @@ class CodexFile:
             if name not in d.get("mcp_servers", {}):
                 raise McpError("server missing after write")
         self._write_checked(f, new, check)
-        self._trust(folder)
+        self.trust(folder)
 
     def remove(self, folder: Path, name: str) -> None:
         f = self.file(folder)
@@ -349,7 +349,7 @@ class CodexFile:
                 raise McpError(f"{name!r} is defined in a form this tool does not edit")
         self._write_checked(f, new, check)
 
-    def _trust(self, folder: Path) -> None:
+    def trust(self, folder: Path) -> None:
         """Codex reads a project .codex/config.toml only for trusted projects."""
         g = self.global_config
         text = g.read_text(encoding="utf8") if g.exists() else ""
@@ -407,7 +407,7 @@ class CodexGlobal(CodexFile):
     def file(self, folder=None) -> Path:
         return self.global_config
 
-    def _trust(self, folder) -> None:
+    def trust(self, folder) -> None:
         pass
 
 

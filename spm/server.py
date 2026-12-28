@@ -376,7 +376,10 @@ def _pick_folder_macos(start: str | None) -> str | None:
 
 
 def pick_folder(start: str | None) -> str | None:
-    """Native folder dialog. Tk runs in its own thread per call."""
+    """Native folder dialog. Tk runs in its own thread per call. For a start
+    folder that is gone (moved or renamed) it opens the closest parent left."""
+    if start:
+        start = next((str(p) for p in (Path(start), *Path(start).parents) if p.is_dir()), None)
     if MACOS:
         return _pick_folder_macos(start)
     result: dict = {}
